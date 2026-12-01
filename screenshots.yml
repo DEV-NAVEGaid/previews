@@ -1,0 +1,64 @@
+name: Screenshots
+
+on:
+  push:
+    branches: [main]
+    paths: ["*/index.html", "*/styles.css", "*/script.js"]
+  workflow_dispatch: # Actions > Screenshots > Run workflow: catches up on anything a failed run left out
+
+# The queue: one run at a time. A push during a run waits as the one pending run; further pushes replace that
+# pending run instead of stacking up, which loses nothing because every run photographs ALL stale sites
+# (index.html hash != preview.json), not just the ones of the push that started it.
+concurrency:
+  group: screenshots
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  shoot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PLAYWRIGHT_VERSION: "1.49.1"
+      SHOT_CONCURRENCY: "4" # sites photographed at once inside a run
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Cache the browser
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ env.PLAYWRIGHT_VERSION }}
+
+      # Next to shoot.mjs so its import resolves; never committed (the commit step adds preview files only).
+      - name: Install Playwright
+        run: |
+          npm install --prefix .github/screenshots --no-save --no-package-lock "playwright@$PLAYWRIGHT_VERSION"
+          .github/screenshots/node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Photograph stale sites
+        run: node .github/screenshots/shoot.mjs
+
+      # Also after a failed photo: the ones that worked still get committed.
+      - name: Commit the photos
+        if: ${{ !cancelled() }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- '*/preview.jpg' '*/preview.json'
+          if git diff --cached --quiet; then echo "Nothing new"; exit 0; fi
+          git commit -q -m "Screenshots"
+          # The dashboard may push a site meanwhile: replay this commit on top and try again.
+          # Only preview.* files change here and the dashboard never touches them, so the rebase can't conflict.
+          for attempt in 1 2 3 4 5; do
+            git push origin HEAD:main && exit 0
+            sleep $((attempt * 3))
+            git pull --rebase -q origin main
+          done
+          exit 1
